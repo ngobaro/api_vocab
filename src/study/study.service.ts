@@ -8,26 +8,54 @@ import { StreakService } from '../stats/streak.service';
 import { AnswerDto, StartSessionDto } from './study.dto';
 import { applyAnswer, CardMode, modeForBox, priority } from './scheduler';
 
+interface ProgressView { planned: number; answered: number; correct: number; wrong: number; percent: number }
+
 @Injectable()
 export class StudyService {
   constructor(private ds: DataSource, private decks: DecksService, private streak: StreakService) {}
 
-  /** Bắt đầu / tiếp tục khảo: tạo phiên mới + hàng đợi các từ còn phải khảo hôm nay. */
+  /** Bắt đầu / tiếp tục khảo 1 kho, nhiều kho hoặc tất cả kho: tạo phiên mới + hàng đợi các từ còn phải khảo hôm nay. */
   async start(userId: string, dto: StartSessionDto) {
-    const deck = await this.decks.getOwned(userId, dto.deckId);
+    const decks = await this.resolveDecks(userId, dto);
     const today = todayVN();
 
-    await this.ds.getRepository(StudySession).update(
-      { userId, deckId: deck.id, status: 'in_progress' },
-      { status: 'abandoned', endedAt: new Date() },
-    );
+    // mỗi user chỉ có 1 phiên đang chạy; phiên cũ bị bỏ ngang => đánh dấu abandoned (tiến độ đã lưu theo từng câu)
+    await this.ds.getRepository(StudySession).update({ userId, status: 'in_progress' }, { status: 'abandoned', endedAt: new Date() });
     const sessions = this.ds.getRepository(StudySession);
     const session = await sessions.save(
-      sessions.create({ userId, deckId: deck.id, mode: dto.mode, status: 'in_progress', lastActivityAt: new Date() }),
+      sessions.create({ userId, deckId: decks[0].id, mode: dto.mode, status: 'in_progress', lastActivityAt: new Date() }),
     );
 
-    const { cards, progress } = await this.buildQueue(userId, deck, today, dto.mode);
-    return { session: { id: session.id, mode: session.mode }, progress, cards };
+    const parts: { deck: Deck; cards: any[]; progress: ProgressView }[] = [];
+    for (const deck of decks) parts.push({ deck, ...(await this.buildQueue(userId, deck, today, dto.mode)) });
+
+    // trộn đều các kho: lấy lần lượt 1 thẻ từ mỗi kho
+    const cards: any[] = [];
+    const longest = Math.max(0, ...parts.map((p) => p.cards.length));
+    for (let i = 0; i < longest; i++) for (const p of parts) if (p.cards[i]) cards.push(p.cards[i]);
+
+    const progressByDeck: Record<string, ProgressView> = {};
+    for (const p of parts) progressByDeck[p.deck.id] = p.progress;
+    const sum = (k: 'planned' | 'answered' | 'correct' | 'wrong') => parts.reduce((n, p) => n + p.progress[k], 0);
+    const planned = sum('planned');
+    const answered = sum('answered');
+    const progress = {
+      planned, answered, correct: sum('correct'), wrong: sum('wrong'),
+      percent: planned > 0 ? Math.min(100, Math.round((answered / planned) * 100)) : 0,
+    };
+
+    return { session: { id: session.id, mode: session.mode }, progress, progressByDeck, cards };
+  }
+
+  private async resolveDecks(userId: string, dto: StartSessionDto): Promise<Deck[]> {
+    if (dto.allDecks) {
+      const all = await this.ds.getRepository(Deck).find({ where: { userId }, order: { createdAt: 'ASC' } });
+      if (!all.length) throw new BadRequestException('Bạn chưa có kho nào');
+      return all;
+    }
+    const ids = [...new Set(dto.deckIds?.length ? dto.deckIds : dto.deckId ? [dto.deckId] : [])];
+    if (!ids.length) throw new BadRequestException('Hãy chọn ít nhất 1 kho để khảo');
+    return Promise.all(ids.map((id) => this.decks.getOwned(userId, id)));
   }
 
   async answer(userId: string, dto: AnswerDto) {
@@ -38,7 +66,7 @@ export class StudyService {
       if (!session) throw new NotFoundException('Không tìm thấy phiên khảo');
       if (session.status !== 'in_progress') throw new BadRequestException('Phiên khảo đã kết thúc, hãy bắt đầu phiên mới');
 
-      const word = await em.findOne(Word, { where: { id: dto.wordId, userId, deckId: session.deckId } });
+      const word = await em.findOne(Word, { where: { id: dto.wordId, userId } });
       const prog = word && (await em.findOne(WordProgress, { where: { wordId: word.id } }));
       if (!word || !prog) throw new NotFoundException('Không tìm thấy từ');
 
@@ -58,15 +86,15 @@ export class StudyService {
 
       await em.save(
         em.create(ReviewLog, {
-          sessionId: session.id, wordId: word.id, userId, deckId: session.deckId, day: today,
+          sessionId: session.id, wordId: word.id, userId, deckId: word.deckId, day: today,
           mode: dto.mode, isCorrect, userAnswer: dto.answer.slice(0, 500),
           responseMs: dto.responseMs ?? 0, boxBefore: before, boxAfter: prog.box,
         }),
       );
 
       // tiến độ trong ngày của kho (lưu NGAY => thoát giữa chừng không mất)
-      let dp = await em.findOne(DailyDeckProgress, { where: { userId, deckId: session.deckId, day: today } });
-      if (!dp) dp = em.create(DailyDeckProgress, { userId, deckId: session.deckId, day: today, plannedCount: 1, answeredCount: 0, correctCount: 0, wrongCount: 0 });
+      let dp = await em.findOne(DailyDeckProgress, { where: { userId, deckId: word.deckId, day: today } });
+      if (!dp) dp = em.create(DailyDeckProgress, { userId, deckId: word.deckId, day: today, plannedCount: 1, answeredCount: 0, correctCount: 0, wrongCount: 0 });
       if (answeredBefore === 0) dp.answeredCount += 1;
       if (isCorrect) dp.correctCount += 1; else dp.wrongCount += 1;
       dp.plannedCount = Math.max(dp.plannedCount, dp.answeredCount);
@@ -80,6 +108,7 @@ export class StudyService {
       return {
         isCorrect,
         almost,
+        deckId: word.deckId,
         correctAnswer: { term: word.term, pos: word.pos, meaning: word.meaning, example: word.example, audioUrl: word.audioUrl },
         // sai => client chèn lại từ này sau vài thẻ nữa, tới khi trả lời đúng đủ số lần
         requeue: isCorrect ? null : { afterCards: 3 + Math.floor(Math.random() * 3), needCorrect: prog.lapses >= 3 ? 2 : 1 },
@@ -99,8 +128,7 @@ export class StudyService {
       s.endedAt = new Date();
       await sessions.save(s);
     }
-    const dp = await this.ds.getRepository(DailyDeckProgress).findOne({ where: { userId, deckId: s.deckId, day: todayVN() } });
-    return { status: s.status, progress: this.progressView(dp) };
+    return { status: s.status };
   }
 
   // ---------- internal ----------
@@ -179,6 +207,8 @@ export class StudyService {
 
       return {
         wordId: w.id,
+        deckId: deck.id,
+        deckName: deck.name,
         mode,
         isNew: p.box === 0,
         box: p.box,

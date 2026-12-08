@@ -120,10 +120,50 @@ describe('luồng chính (sql.js giả lập DB)', () => {
       .send({ sessionId: s.body.session.id, wordId: c3.wordId, mode: 'type', answer: 'x' }).expect(400);
   });
 
+  it('khảo nhiều kho / tất cả kho trong 1 phiên', async () => {
+    const deck2 = (await http.post('/api/decks').set(auth()).send({ name: 'Kho 2' }).expect(201)).body.id;
+    await http.post(`/api/decks/${deck2}/words/import-commit`).set(auth()).send({
+      items: [{ term: 'sun', pos: 'N', meaning: 'mặt trời' }, { term: 'moon', pos: 'N', meaning: 'mặt trăng' }, { term: 'star', pos: 'N', meaning: 'ngôi sao' }],
+      duplicatePolicy: 'skip',
+    }).expect(201);
+
+    // chưa chọn kho nào => lỗi rõ ràng
+    await http.post('/api/study/sessions').set(auth()).send({ mode: 'type' }).expect(400);
+
+    // tất cả kho: có thẻ của cả 2 kho, mỗi thẻ gắn deckId + deckName
+    const all = await http.post('/api/study/sessions').set(auth()).send({ allDecks: true, mode: 'type' }).expect(201);
+    const byDeck = (id: string) => all.body.cards.filter((c: any) => c.deckId === id);
+    expect(byDeck(deck2)).toHaveLength(3);
+    expect(byDeck(deckId).length).toBeGreaterThan(0);
+    expect(all.body.cards.find((c: any) => c.deckId === deck2).deckName).toBe('Kho 2');
+    expect(Object.keys(all.body.progressByDeck).sort()).toEqual([deckId, deck2].sort());
+    expect(all.body.progress.planned).toBe(
+      all.body.progressByDeck[deckId].planned + all.body.progressByDeck[deck2].planned,
+    );
+
+    // trả lời 1 thẻ của kho 2: tiến độ được ghi đúng vào kho 2, không đụng kho 1
+    const c = byDeck(deck2)[0];
+    const sun = ['sun', 'moon', 'star'].find((t) => c.meaning === ({ sun: 'mặt trời', moon: 'mặt trăng', star: 'ngôi sao' } as any)[t])!;
+    const ans = await http.post('/api/study/answer').set(auth())
+      .send({ sessionId: all.body.session.id, wordId: c.wordId, mode: 'type', answer: sun }).expect(201);
+    expect(ans.body).toMatchObject({ isCorrect: true, deckId: deck2 });
+    expect(ans.body.progress).toMatchObject({ planned: 3, answered: 1 });
+
+    const list = await http.get('/api/decks').set(auth()).expect(200);
+    expect(list.body.find((d: any) => d.id === deck2).today).toMatchObject({ planned: 3, answered: 1 });
+
+    // chọn đúng 1 phần: chỉ kho 2
+    const only = await http.post('/api/study/sessions').set(auth()).send({ deckIds: [deck2], mode: 'type' }).expect(201);
+    expect(only.body.cards.every((c: any) => c.deckId === deck2)).toBe(true);
+    expect(only.body.cards).toHaveLength(2); // 1 từ đã trả lời đúng => hết hạn hôm nay
+
+    await http.post(`/api/study/sessions/${only.body.session.id}/finish`).set(auth()).expect(201);
+  });
+
   it('thống kê', async () => {
     const o = await http.get('/api/stats/overview').set(auth()).expect(200);
     expect(o.body.streak).toMatchObject({ current: 1, studiedToday: true });
-    expect(o.body.todayAnswers).toBe(4);
+    expect(o.body.todayAnswers).toBe(5);
     const d = await http.get(`/api/stats/decks/${deckId}`).set(auth()).expect(200);
     expect(d.body.weakWords.length).toBeGreaterThan(0);
     expect(d.body.retention.last7.total).toBe(4);

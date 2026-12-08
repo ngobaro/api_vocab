@@ -1,7 +1,12 @@
-import { IsIn, IsInt, IsOptional, IsString, IsUUID, Max, MaxLength, Min } from 'class-validator';
+import { ArrayMaxSize, ArrayMinSize, IsArray, IsBoolean, IsIn, IsInt, IsOptional, IsString, IsUUID, Max, MaxLength, Min } from 'class-validator';
 
 export class StartSessionDto {
-  @IsUUID() deckId: string;
+  /** Khảo 1 kho (giữ để tương thích) */
+  @IsOptional() @IsUUID() deckId?: string;
+  /** Khảo nhiều kho cùng lúc */
+  @IsOptional() @IsArray() @ArrayMinSize(1) @ArrayMaxSize(50) @IsUUID('all', { each: true }) deckIds?: string[];
+  /** Khảo TẤT CẢ kho của user */
+  @IsOptional() @IsBoolean() allDecks?: boolean;
   @IsIn(['choose', 'listen', 'type', 'mixed']) mode: 'choose' | 'listen' | 'type' | 'mixed';
 }
 
