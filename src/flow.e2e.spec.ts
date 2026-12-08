@@ -77,8 +77,8 @@ describe('luồng chính (sql.js giả lập DB)', () => {
     const term = (id: string) => words.find((w: any) => w.id === id).term;
 
     const [c1, c2, c3] = s.body.cards;
-    expect(c1.mode).toBe('choose');
-    expect(c1.options).toContain(term(c1.wordId));
+    expect(c1.rounds.map((r: any) => r.mode)).toEqual(['choose', 'listen', 'type']); // mỗi từ học đủ 3 kiểu
+    expect(c1.rounds[0].options).toContain(term(c1.wordId));
 
     const a1 = await http.post('/api/study/answer').set(auth())
       .send({ sessionId: s.body.session.id, wordId: c1.wordId, mode: 'choose', answer: term(c1.wordId) }).expect(201);
@@ -143,7 +143,7 @@ describe('luồng chính (sql.js giả lập DB)', () => {
 
     // trả lời 1 thẻ của kho 2: tiến độ được ghi đúng vào kho 2, không đụng kho 1
     const c = byDeck(deck2)[0];
-    const sun = ['sun', 'moon', 'star'].find((t) => c.meaning === ({ sun: 'mặt trời', moon: 'mặt trăng', star: 'ngôi sao' } as any)[t])!;
+    const sun = ['sun', 'moon', 'star'].find((t) => c.rounds[0].meaning === ({ sun: 'mặt trời', moon: 'mặt trăng', star: 'ngôi sao' } as any)[t])!;
     const ans = await http.post('/api/study/answer').set(auth())
       .send({ sessionId: all.body.session.id, wordId: c.wordId, mode: 'type', answer: sun }).expect(201);
     expect(ans.body).toMatchObject({ isCorrect: true, deckId: deck2 });
@@ -171,6 +171,42 @@ describe('luồng chính (sql.js giả lập DB)', () => {
     expect(h.body).toHaveLength(1);
     const ex = await http.get(`/api/decks/${deckId}/export`).set(auth()).expect(200);
     expect(ex.text).toContain('apple (N): quả táo');
+  });
+
+  it('mỗi từ học qua cả 3 kiểu: chỉ vòng cuối (hoặc khi sai) mới tính vào tiến độ', async () => {
+    const d3 = (await http.post('/api/decks').set(auth()).send({ name: 'Kho 3' }).expect(201)).body.id;
+    await http.post(`/api/decks/${d3}/words/import-commit`).set(auth()).send({
+      items: [{ term: 'red', meaning: 'đỏ' }, { term: 'blue', meaning: 'xanh dương' }, { term: 'green', meaning: 'xanh lá' }],
+      duplicatePolicy: 'skip',
+    }).expect(201);
+    const words = (await http.get(`/api/decks/${d3}/words`).set(auth())).body.items;
+    const term = (id: string) => words.find((w: any) => w.id === id).term;
+
+    const s = await http.post('/api/study/sessions').set(auth()).send({ deckIds: [d3], modes: ['type', 'choose', 'listen'] }).expect(201);
+    expect(s.body.cards).toHaveLength(3);
+    const [c1, c2] = s.body.cards;
+    expect(c1.rounds.map((r: any) => r.mode)).toEqual(['choose', 'listen', 'type']); // luôn đúng thứ tự dễ -> khó
+    const ans = (c: any, answer: string, mode: string, finalRound: boolean) =>
+      http.post('/api/study/answer').set(auth()).send({ sessionId: s.body.session.id, wordId: c.wordId, mode, answer, finalRound }).expect(201);
+
+    const r1 = await ans(c1, term(c1.wordId), 'choose', false);
+    expect(r1.body).toMatchObject({ isCorrect: true, word: { box: 0 }, progress: { planned: 3, answered: 0 } });
+    const r2 = await ans(c1, term(c1.wordId), 'listen', false);
+    expect(r2.body.word.box).toBe(0);
+    const r3 = await ans(c1, term(c1.wordId), 'type', true);
+    expect(r3.body).toMatchObject({ isCorrect: true, word: { box: 1 }, progress: { planned: 3, answered: 1 } });
+
+    // sai ở vòng giữa: áp dụng ngay (tính vào tiến độ) và phải khảo lại
+    const w1 = await ans(c2, 'zzz', 'choose', false);
+    expect(w1.body.isCorrect).toBe(false);
+    expect(w1.body.requeue).not.toBeNull();
+    expect(w1.body.progress.answered).toBe(2);
+
+    // mở phiên mới (như thoát ra rồi vào lại): từ đã xong không quay lại, từ làm dở / sai thì còn
+    const again = await http.post('/api/study/sessions').set(auth()).send({ deckIds: [d3], modes: ['listen'] }).expect(201);
+    expect(again.body.cards).toHaveLength(2);
+    expect(again.body.cards.every((c: any) => c.rounds.length === 1 && c.rounds[0].mode === 'listen')).toBe(true);
+    expect(again.body.progress).toMatchObject({ planned: 3, answered: 2 });
   });
 
   it('không xem được dữ liệu của người khác', async () => {

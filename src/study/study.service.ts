@@ -1,12 +1,12 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
-import { DataSource } from 'typeorm';
+import { DataSource, In } from 'typeorm';
 import { levenshtein, normalizeTerm, shuffle } from '../common/text.util';
 import { todayVN } from '../common/date.util';
 import { DecksService } from '../decks/decks.service';
 import { DailyDeckProgress, Deck, ReviewLog, StudySession, Word, WordProgress } from '../entities';
 import { StreakService } from '../stats/streak.service';
 import { AnswerDto, StartSessionDto } from './study.dto';
-import { applyAnswer, CardMode, modeForBox, priority } from './scheduler';
+import { applyAnswer, CardMode, priority } from './scheduler';
 
 interface ProgressView { planned: number; answered: number; correct: number; wrong: number; percent: number }
 
@@ -17,17 +17,18 @@ export class StudyService {
   /** Bắt đầu / tiếp tục khảo 1 kho, nhiều kho hoặc tất cả kho: tạo phiên mới + hàng đợi các từ còn phải khảo hôm nay. */
   async start(userId: string, dto: StartSessionDto) {
     const decks = await this.resolveDecks(userId, dto);
+    const modes = this.resolveModes(dto);
     const today = todayVN();
 
     // mỗi user chỉ có 1 phiên đang chạy; phiên cũ bị bỏ ngang => đánh dấu abandoned (tiến độ đã lưu theo từng câu)
     await this.ds.getRepository(StudySession).update({ userId, status: 'in_progress' }, { status: 'abandoned', endedAt: new Date() });
     const sessions = this.ds.getRepository(StudySession);
     const session = await sessions.save(
-      sessions.create({ userId, deckId: decks[0].id, mode: dto.mode, status: 'in_progress', lastActivityAt: new Date() }),
+      sessions.create({ userId, deckId: decks[0].id, mode: modes.length === 3 ? 'mixed' : modes.length === 1 ? modes[0] : 'multi', status: 'in_progress', lastActivityAt: new Date() }),
     );
 
     const parts: { deck: Deck; cards: any[]; progress: ProgressView }[] = [];
-    for (const deck of decks) parts.push({ deck, ...(await this.buildQueue(userId, deck, today, dto.mode)) });
+    for (const deck of decks) parts.push({ deck, ...(await this.buildQueue(userId, deck, today, modes)) });
 
     // trộn đều các kho: lấy lần lượt 1 thẻ từ mỗi kho
     const cards: any[] = [];
@@ -44,7 +45,13 @@ export class StudyService {
       percent: planned > 0 ? Math.min(100, Math.round((answered / planned) * 100)) : 0,
     };
 
-    return { session: { id: session.id, mode: session.mode }, progress, progressByDeck, cards };
+    return { session: { id: session.id, mode: session.mode, modes }, progress, progressByDeck, cards };
+  }
+
+  private resolveModes(dto: StartSessionDto): CardMode[] {
+    const ALL: CardMode[] = ['choose', 'listen', 'type']; // thứ tự dễ -> khó
+    const picked: string[] = dto.modes?.length ? dto.modes : !dto.mode || dto.mode === 'mixed' ? ALL : [dto.mode];
+    return ALL.filter((m) => picked.includes(m));
   }
 
   private async resolveDecks(userId: string, dto: StartSessionDto): Promise<Deck[]> {
@@ -76,13 +83,14 @@ export class StudyService {
       const almost = !isCorrect && dto.mode !== 'choose' && given.length > 0 && levenshtein(given, word.termKey) === 1;
 
       // cập nhật tiến độ từ
+      // Mỗi từ được hỏi qua nhiều kiểu (vòng). Sai => áp dụng ngay. Đúng ở vòng chưa cuối => chỉ ghi nhận, chưa lên mức nhớ.
+      const applyProgress = !isCorrect || dto.finalRound !== false;
+      const alreadyCountedToday = !!prog.lastReviewedAt && todayVN(new Date(prog.lastReviewedAt)) === today;
       const before = prog.box;
-      const next = applyAnswer(prog, isCorrect, today);
-      Object.assign(prog, next, { lastReviewedAt: new Date() });
-      await em.save(prog);
-
-      // lần đầu trả lời từ này trong ngày?
-      const answeredBefore = await em.count(ReviewLog, { where: { wordId: word.id, userId, day: today } });
+      if (applyProgress) {
+        Object.assign(prog, applyAnswer(prog, isCorrect, today), { lastReviewedAt: new Date() });
+        await em.save(prog);
+      }
 
       await em.save(
         em.create(ReviewLog, {
@@ -95,7 +103,7 @@ export class StudyService {
       // tiến độ trong ngày của kho (lưu NGAY => thoát giữa chừng không mất)
       let dp = await em.findOne(DailyDeckProgress, { where: { userId, deckId: word.deckId, day: today } });
       if (!dp) dp = em.create(DailyDeckProgress, { userId, deckId: word.deckId, day: today, plannedCount: 1, answeredCount: 0, correctCount: 0, wrongCount: 0 });
-      if (answeredBefore === 0) dp.answeredCount += 1;
+      if (applyProgress && !alreadyCountedToday) dp.answeredCount += 1; // từ được tính là "đã khảo" khi có kết quả tính vào tiến độ
       if (isCorrect) dp.correctCount += 1; else dp.wrongCount += 1;
       dp.plannedCount = Math.max(dp.plannedCount, dp.answeredCount);
       await em.save(dp);
@@ -145,7 +153,7 @@ export class StudyService {
     };
   }
 
-  private async buildQueue(userId: string, deck: Deck, today: string, sessionMode: string) {
+  private async buildQueue(userId: string, deck: Deck, today: string, modes: CardMode[]) {
     // Từ đã trả lời hôm nay (để tính hạn mức và để giữ lại các từ sai cần khảo lại)
     const logs = await this.ds.getRepository(ReviewLog).find({
       where: { userId, deckId: deck.id, day: today },
@@ -183,7 +191,11 @@ export class StudyService {
     let dp = await dpRepo.findOne({ where: { userId, deckId: deck.id, day: today } });
     if (!dp) dp = dpRepo.create({ userId, deckId: deck.id, day: today, answeredCount: 0, correctCount: 0, wrongCount: 0 });
     dp.plannedCount = plannedIds.size;
-    dp.answeredCount = Math.max(dp.answeredCount, answeredIds.size);
+    // "đã khảo xong" = từ đã có kết quả tính vào tiến độ hôm nay (không tính các từ mới chỉ làm dở vài vòng)
+    const touched = answeredIds.size
+      ? await this.ds.getRepository(WordProgress).find({ where: { wordId: In([...answeredIds]) }, select: { wordId: true, lastReviewedAt: true } })
+      : [];
+    dp.answeredCount = touched.filter((t) => t.lastReviewedAt && todayVN(new Date(t.lastReviewedAt)) === today).length;
     await dpRepo.save(dp);
 
     // kho từ để tạo đáp án nhiễu cho dạng "chọn thẻ"
@@ -191,34 +203,32 @@ export class StudyService {
 
     const cards = queue.map(({ p }) => {
       const w = p.word!;
-      let mode: CardMode = sessionMode === 'mixed' ? modeForBox(p.box) : (sessionMode as CardMode);
-      let options: string[] | undefined;
-
-      if (mode === 'choose') {
+      const distractors = () => {
         const seen = new Set([w.termKey]);
-        const distractors = shuffle(pool.filter((x) => x.id !== w.id))
+        return shuffle(pool.filter((x) => x.id !== w.id))
           .sort((a, b) => Number(b.pos === w.pos) - Number(a.pos === w.pos))
           .filter((x) => !seen.has(x.termKey) && !!seen.add(x.termKey))
           .slice(0, 3)
           .map((x) => x.term);
-        if (distractors.length < 1) mode = 'type'; // kho quá ít từ để chọn
-        else options = shuffle([w.term, ...distractors]);
-      }
-
-      return {
-        wordId: w.id,
-        deckId: deck.id,
-        deckName: deck.name,
-        mode,
-        isNew: p.box === 0,
-        box: p.box,
-        pos: w.pos,
-        meaning: mode === 'listen' ? undefined : w.meaning,
-        options,
-        // dạng nghe: client phát audioUrl, nếu null thì dùng speechSynthesis đọc speakText
-        speakText: mode === 'listen' ? w.term : undefined,
-        audioUrl: mode === 'listen' ? w.audioUrl : undefined,
       };
+
+      // mỗi từ có nhiều "vòng", mỗi vòng 1 kiểu: chọn thẻ -> nghe gõ -> gõ
+      const rounds: any[] = [];
+      for (const m of modes) {
+        if (m === 'choose') {
+          const d = distractors();
+          if (d.length >= 1) rounds.push({ mode: 'choose', meaning: w.meaning, options: shuffle([w.term, ...d]) });
+          // kho quá ít từ => bỏ vòng chọn thẻ
+        } else if (m === 'listen') {
+          // client phát audioUrl, nếu null thì dùng speechSynthesis đọc speakText
+          rounds.push({ mode: 'listen', speakText: w.term, audioUrl: w.audioUrl });
+        } else {
+          rounds.push({ mode: 'type', meaning: w.meaning });
+        }
+      }
+      if (!rounds.length) rounds.push({ mode: 'type', meaning: w.meaning });
+
+      return { wordId: w.id, deckId: deck.id, deckName: deck.name, isNew: p.box === 0, box: p.box, pos: w.pos, rounds };
     });
 
     return { cards, progress: this.progressView(dp) };
