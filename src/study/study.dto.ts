@@ -7,6 +7,8 @@ export class StartSessionDto {
   @IsOptional() @IsArray() @ArrayMinSize(1) @ArrayMaxSize(50) @IsUUID('all', { each: true }) deckIds?: string[];
   /** Khảo TẤT CẢ kho của user */
   @IsOptional() @IsBoolean() allDecks?: boolean;
+  /** true = "Học lại": bắt đầu lượt học mới (tiến độ từng kiểu tính lại từ 0; không ảnh hưởng lịch ôn dài hạn) */
+  @IsOptional() @IsBoolean() restart?: boolean;
   /** Các kiểu khảo được chọn. Mỗi từ sẽ được hỏi lần lượt qua từng kiểu (chọn thẻ -> nghe -> gõ). Bỏ trống = cả 3 kiểu. */
   @IsOptional() @IsArray() @ArrayMinSize(1) @ArrayMaxSize(3) @IsIn(['choose', 'listen', 'type'], { each: true }) modes?: ('choose' | 'listen' | 'type')[];
   /** Tương thích bản cũ: 'mixed' = cả 3 kiểu */

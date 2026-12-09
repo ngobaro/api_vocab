@@ -2,7 +2,8 @@ import { Injectable, NotFoundException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { LessThanOrEqual, Repository } from 'typeorm';
 import { todayVN } from '../common/date.util';
-import { DailyDeckProgress, Deck, Word, WordProgress } from '../entities';
+import { Deck, Word, WordProgress } from '../entities';
+import { ProgressService } from './progress.service';
 import { CreateDeckDto, UpdateDeckDto } from './decks.dto';
 
 @Injectable()
@@ -11,7 +12,7 @@ export class DecksService {
     @InjectRepository(Deck) private decks: Repository<Deck>,
     @InjectRepository(Word) private words: Repository<Word>,
     @InjectRepository(WordProgress) private progress: Repository<WordProgress>,
-    @InjectRepository(DailyDeckProgress) private daily: Repository<DailyDeckProgress>,
+    private progressSvc: ProgressService,
   ) {}
 
   async getOwned(userId: string, deckId: string): Promise<Deck> {
@@ -21,27 +22,16 @@ export class DecksService {
   }
 
   async list(userId: string) {
-    const today = todayVN();
+    const todayStr = todayVN();
     const decks = await this.decks.find({ where: { userId }, order: { createdAt: 'ASC' } });
     return Promise.all(
       decks.map(async (d) => {
-        const [wordCount, dueCount, dp] = await Promise.all([
+        const [wordCount, dueCount, today] = await Promise.all([
           this.words.count({ where: { deckId: d.id } }),
-          this.progress.count({ where: { deckId: d.id, nextReviewAt: LessThanOrEqual(today) } }),
-          this.daily.findOne({ where: { userId, deckId: d.id, day: today } }),
+          this.progress.count({ where: { deckId: d.id, nextReviewAt: LessThanOrEqual(todayStr) } }),
+          this.progressSvc.view(userId, d.id, todayStr),
         ]);
-        const planned = dp?.plannedCount ?? 0;
-        const answered = dp?.answeredCount ?? 0;
-        return {
-          ...d,
-          wordCount,
-          dueCount,
-          today: {
-            planned,
-            answered,
-            percent: planned > 0 ? Math.min(100, Math.round((answered / planned) * 100)) : 0,
-          },
-        };
+        return { ...d, wordCount, dueCount, today };
       }),
     );
   }

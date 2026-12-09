@@ -10,6 +10,8 @@ export class ReviewLog {
   @Column({ type: 'varchar', length: 36 }) deckId: string;
   @Column({ type: 'date' }) day: string;
   @Column({ type: 'varchar', length: 10 }) mode: string;
+  /** Lượt học trong ngày: 1 = theo lịch, >= 2 = "học lại" */
+  @Column({ type: 'int', default: 1 }) passNo: number;
   @Column({ type: 'boolean' }) isCorrect: boolean;
   @Column({ type: 'varchar', length: 500, default: '' }) userAnswer: string;
   @Column({ type: 'int', default: 0 }) responseMs: number;

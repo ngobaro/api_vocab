@@ -14,7 +14,7 @@ export class AudioService {
   constructor(@InjectRepository(Word) private words: Repository<Word>) {}
 
   enrichInBackground(wordIds: string[]) {
-    if (!wordIds.length) return;
+    if (!wordIds.length || process.env.DISABLE_AUDIO === 'true') return; // DISABLE_AUDIO=true dùng khi chạy test
     void this.run(wordIds).catch((e) => this.log.warn(`enrich failed: ${e?.message}`));
   }
 
